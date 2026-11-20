@@ -1,6 +1,17 @@
-**Test 评测：**[官方下载、1+64 转换与完整 Test100 入口](TEST.md)。
+# CylinderFlow UVP VGAE 位置编码实验
 
-# VGAE · CylinderFlow stride-8 · 四卡扩容
+本分支比较普通邻域注意力 `plain` 与二维物理坐标 RoPE `rope`。在已有 Linux 四卡训练环境中，从仓库根目录分别运行以下命令。
+
+```bash
+bash scripts/train_position.sh plain
+bash scripts/train_position.sh rope
+```
+
+每条命令独占同一节点上的四卡。数据准备、断点恢复、Validation100 重建和权重导出见[四卡训练说明](POSITION.md)。
+
+## 原仓库的 UV 四卡扩容实验
+
+Test 评测的官方下载、1+64 转换与完整入口见 [TEST.md](TEST.md)。
 
 **NAS 运行：**[启动入口与共享目录设置](NAS.md)。
 

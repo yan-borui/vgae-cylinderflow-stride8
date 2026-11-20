@@ -74,6 +74,42 @@ def architecture(config: dict) -> dict:
     }
 
 
+def position_spec(mode: str, scales: dict) -> dict:
+    from . import POSITION_PROTOCOL
+
+    if mode not in ("plain", "rope"):
+        raise ValueError("expected plain or rope")
+    config = {
+        "id": f"w512_d4-4-2_c4_{mode}",
+        "width": 512,
+        "depths": [4, 4, 2],
+        "latent": 4,
+    }
+    spec = run_spec(config, seed=0, stage=1)
+    spec.update(id=mode, protocol=POSITION_PROTOCOL, position_scales=scales)
+    spec["architecture"].update(
+        in_node_features=3,
+        coarse_attention={
+            "mode": mode,
+            "heads": 8,
+            "wavelengths": scales["wavelengths"],
+        },
+    )
+    recipe = spec["recipe"]
+    del recipe["minimum_epochs"], recipe["early_stop_patience"]
+    recipe.update(
+        activation_checkpointing=True,
+        reconstruction="normalized_uvp_global_node_channel_mse",
+        optimizer="Adam",
+        scheduler="ReduceLROnPlateau_train_epoch_mean_total",
+        lr_patience=50,
+        minimum_lr=0.0,
+        stopping_learning_rate=1e-8,
+        selection="validation24_uvp_total_loss",
+    )
+    return spec
+
+
 def run_spec(config: dict, seed: int, stage: int) -> dict:
     return {
         "id": f"{config['id']}_seed{seed}",

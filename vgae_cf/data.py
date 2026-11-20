@@ -41,6 +41,12 @@ def sampled_frame(seed: int, epoch: int, trajectory: int) -> int:
 class Dataset:
     """Only the released Train/Validation trajectories can be read."""
 
+    fields = ("u", "v")
+    graph_format = GRAPH_FORMAT
+    graph_cache = "uv_graphs"
+    inventory_file = "graph_inventory.json"
+    identity_file = "data_identity.json"
+
     def __init__(self, directory: str | Path):
         self.directory = Path(directory).expanduser().resolve(strict=True)
         self.dataset_file = self.directory / DATA_FILE
@@ -65,15 +71,16 @@ class Dataset:
                 "only the official Train 0..999 / Validation 1000..1099 split is supported"
             )
         self.normalization = copy.deepcopy(m["train_only_normalization"])
+        channels = len(self.fields)
         self.mean = torch.tensor(
-            self.normalization["field_mean"][:2], dtype=torch.float32
+            self.normalization["field_mean"][:channels], dtype=torch.float32
         )
         self.std = torch.tensor(
-            self.normalization["field_std"][:2], dtype=torch.float32
+            self.normalization["field_std"][:channels], dtype=torch.float32
         )
         if (
-            self.mean.shape != (2,)
-            or self.std.shape != (2,)
+            self.mean.shape != (channels,)
+            or self.std.shape != (channels,)
             or not torch.isfinite(self.mean).all()
         ):
             raise ValueError("invalid Train UV normalization")
@@ -81,7 +88,7 @@ class Dataset:
             raise ValueError("invalid Train UV standard deviation")
         if float(self.normalization["inlet_std"]) <= 0:
             raise ValueError("invalid inlet normalization")
-        self.graph_directory = self.directory / "uv_graphs"
+        self.graph_directory = self.directory / self.graph_cache
         self._graphs: dict[int, Graph] = {}
         with h5py.File(self.dataset_file, "r") as handle:
             required = {
@@ -116,9 +123,9 @@ class Dataset:
             "dataset_revision": DATA_REVISION,
             "dataset_bytes": self.dataset_file.stat().st_size,
             "manifest": self.manifest,
-            "model_fields": ["u", "v"],
+            "model_fields": list(self.fields),
             "coarse_level": 3,
-            "graph_format": GRAPH_FORMAT,
+            "graph_format": self.graph_format,
             "test_accessed": False,
         }
 
@@ -131,16 +138,21 @@ class Dataset:
             "dataset_revision": DATA_REVISION,
             "dataset_bytes": self.dataset_file.stat().st_size,
             "normalization": self.normalization,
-            "format": GRAPH_FORMAT,
+            "format": self.graph_format,
         }
 
     def read_uv(self, index: int, start: int = 0, stop: int = 65) -> np.ndarray:
+        return self.read_fields(index, start, stop)[..., :2]
+
+    def read_fields(self, index: int, start: int = 0, stop: int = 65) -> np.ndarray:
         self._check_index(index)
         if not 0 <= start < stop <= 75:
             raise ValueError("field access must remain within stored frames 0..74")
         with h5py.File(self.dataset_file, "r") as handle:
             values = np.asarray(
-                handle[f"trajectory_{index:04d}/uvp"][start:stop, :, :2],
+                handle[f"trajectory_{index:04d}/uvp"][
+                    start:stop, :, : len(self.fields)
+                ],
                 dtype=np.float32,
             )
         if not np.isfinite(values).all():
@@ -165,7 +177,7 @@ class Dataset:
             if cache.is_file():
                 saved = torch.load(cache, map_location="cpu", weights_only=True)
                 if (
-                    saved["format"] != GRAPH_FORMAT
+                    saved["format"] != self.graph_format
                     or saved["data_identity"] != self.graph_identity()
                 ):
                     raise ValueError(
@@ -218,13 +230,13 @@ class Dataset:
                     (len(points), 1), float(inlet), dtype=torch.float32
                 )
                 graph = ScaleEdgeAttr(0.15)(graph)
-                graph = AddDirichletMask(2, [0, 1], [2, 4])(graph)
+                graph = AddDirichletMask(len(self.fields), [0, 1], [2, 4])(graph)
                 graph = MeshCoarsening(
                     num_scales=5,
                     rel_pos_scaling=[0.15, 0.3, 0.6, 1.2, 2.4],
                     scalar_rel_pos=True,
                 )(graph)
-                initial = torch.from_numpy(self.read_uv(index, 0, 1)[0])
+                initial = torch.from_numpy(self.read_fields(index, 0, 1)[0])
                 graph.boundary_values = torch.where(
                     graph.dirichlet_mask,
                     (initial - self.mean) / self.std,
@@ -238,12 +250,20 @@ class Dataset:
 
     def frame(self, index: int, frame: int) -> Graph:
         graph = self.static_graph(index)
-        field = torch.from_numpy(self.read_uv(index, frame, frame + 1)[0])
+        field = torch.from_numpy(self.read_fields(index, frame, frame + 1)[0])
         graph.target = (field - self.mean) / self.std
         graph.field = graph.target.clone()
         graph.trajectory_id = torch.tensor([index], dtype=torch.long)
         graph.frame_id = torch.tensor([frame], dtype=torch.long)
         return graph
+
+
+class UVPDataset(Dataset):
+    fields = ("u", "v", "p")
+    graph_format = "cylinderflow.uvp_graph_hierarchy.v1"
+    graph_cache = "uvp_graphs"
+    inventory_file = "uvp_graph_inventory.json"
+    identity_file = "uvp_data_identity.json"
 
 
 class EpochFrames(torch.utils.data.Dataset):
@@ -259,7 +279,12 @@ class EpochFrames(torch.utils.data.Dataset):
         return self.data.frame(index, sampled_frame(self.seed, self.epoch, index))
 
 
-def prepare(directory: Path, *, download_only: bool = False) -> None:
+def prepare(
+    directory: Path,
+    *,
+    download_only: bool = False,
+    dataset_type: type[Dataset] = Dataset,
+) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for name, folder in ((DATA_FILE, "data"), (MANIFEST_FILE, "metadata")):
         destination = directory / name
@@ -273,8 +298,8 @@ def prepare(directory: Path, *, download_only: bool = False) -> None:
             ):
                 shutil.copyfileobj(response, stream, 1024 * 1024)
             os.replace(temporary, destination)
-    data = Dataset(directory)
-    write_json(directory / "data_identity.json", data.identity())
+    data = dataset_type(directory)
+    write_json(directory / data.identity_file, data.identity())
     if download_only:
         return
     data.graph_directory.mkdir(parents=True, exist_ok=True)
@@ -286,7 +311,7 @@ def prepare(directory: Path, *, download_only: bool = False) -> None:
             temporary = destination.with_suffix(".tmp")
             torch.save(
                 {
-                    "format": GRAPH_FORMAT,
+                    "format": data.graph_format,
                     "data_identity": data.graph_identity(),
                     "graph": graph.to_dict(),
                 },
@@ -303,4 +328,4 @@ def prepare(directory: Path, *, download_only: bool = False) -> None:
         data._graphs.pop(index, None)
         if len(inventory) % 50 == 0:
             print(f"Prepared {len(inventory)}/1100 static graphs", flush=True)
-    write_json(directory / "graph_inventory.json", inventory)
+    write_json(directory / data.inventory_file, inventory)

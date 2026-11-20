@@ -31,12 +31,12 @@ def append_json(file_name: str | Path, value: object) -> None:
 
 
 @contextmanager
-def file_lock(directory: Path):
+def file_lock(directory: Path, *, wait: bool = False):
     """Serialize shared-directory writers with atomic mkdir."""
     from .portable_lock import DirectoryLock
 
     directory.mkdir(parents=True, exist_ok=True)
-    with DirectoryLock(directory / ".lock"):
+    with DirectoryLock(directory / ".lock", wait=wait):
         yield
 
 

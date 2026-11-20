@@ -9,7 +9,9 @@ import torch
 from torch import nn
 
 from dgn4cfd.graph import Graph
+from dgn4cfd.nn.blocks import InteractionNetwork
 from dgn4cfd.nn.models import VGAE
+from . import UVP_CODEC
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,8 @@ class Posterior:
 
 class UVVGAE(VGAE):
     def encode_latent(self, graph: Graph, normalized_uv: torch.Tensor) -> Posterior:
+        if normalized_uv.shape != (graph.pos.size(0), self.in_node_features):
+            raise ValueError("input field shape differs from the encoder architecture")
         z, mean, logvar, nodes, edges, indices, batches = super().encode(
             graph, normalized_uv
         )
@@ -65,6 +69,13 @@ class UVVGAE(VGAE):
             raise ValueError(
                 "latent must have shape [number of level-3 nodes, latent channels]"
             )
+        shape = (graph.pos.size(0), self.in_node_features)
+        if graph.dirichlet_mask.shape != shape or graph.boundary_values.shape != shape:
+            raise ValueError(
+                "boundary mask and values must align with the fine-grid field"
+            )
+        if self.in_node_features == 3 and graph.dirichlet_mask[:, 2].any():
+            raise ValueError("CylinderFlow pressure must be predicted on all nodes")
         graph.edge_index, graph.batch = context.edge_indices[-1], context.batches[-1]
         raw = super().decode(
             graph,
@@ -83,19 +94,30 @@ class UVVGAE(VGAE):
         return prediction, posterior.mean, posterior.logvar
 
 
-def build_model(architecture: dict, device: torch.device) -> UVVGAE:
+def build_model(
+    architecture: dict, device: torch.device, *, activation_checkpointing: bool = False
+) -> UVVGAE:
     model = UVVGAE(arch=architecture, device=device)
+    if activation_checkpointing:
+        for module in model.modules():
+            if isinstance(module, InteractionNetwork):
+                module.activation_checkpointing = True
     return nn.SyncBatchNorm.convert_sync_batchnorm(model).to(device)
 
 
 class UVCodec:
     """Eval-only physical UV <-> unstandardized level-3 latent interface."""
 
+    fields = ("u", "v")
+    codec_format = "vgae_cf.codec.v1"
+
     def __init__(self, artifact: str | Path, device: str | torch.device = "cuda"):
         payload = torch.load(artifact, map_location="cpu", weights_only=True)
-        if payload.get("format") != "vgae_cf.codec.v1":
-            raise ValueError("expected an exported UV codec")
+        if payload.get("format") != self.codec_format:
+            raise ValueError(f"expected an exported {self.codec_format} codec")
         self.metadata = payload["metadata"]
+        if self.metadata["fields"] != list(self.fields):
+            raise ValueError("codec fields differ from the saved normalization")
         self.device = torch.device(device)
         self.model = build_model(self.metadata["architecture"], self.device)
         self.model.load_state_dict(payload["model"], strict=True)
@@ -111,13 +133,24 @@ class UVCodec:
             dtype=torch.float32,
         )
 
+        if (
+            self.mean.shape != (len(self.fields),)
+            or self.std.shape != self.mean.shape
+            or not torch.isfinite(self.mean).all()
+            or not torch.isfinite(self.std).all()
+            or not (self.std > 0).all()
+        ):
+            raise ValueError("invalid saved Train field normalization")
+
     @torch.inference_mode()
     def encode(self, graph: Graph, physical_uv: torch.Tensor) -> Posterior:
         """Return posterior mean/logvar/sample and reusable static decoder context."""
         graph = graph.clone().to(self.device)
         values = physical_uv.to(device=self.device, dtype=torch.float32)
-        if values.shape != (graph.pos.shape[0], 2):
-            raise ValueError("physical_uv must have shape [fine nodes, 2]")
+        if values.shape != (graph.pos.shape[0], len(self.fields)):
+            raise ValueError(
+                "physical field must match the fine nodes and codec channels"
+            )
         return self.model.encode_latent(graph, (values - self.mean) / self.std)
 
     @torch.inference_mode()
@@ -135,3 +168,10 @@ class UVCodec:
             graph, latent.to(device=self.device, dtype=torch.float32), context
         )
         return prediction * self.std + self.mean
+
+
+class UVPCodec(UVCodec):
+    """Physical UVP codec for the paper weights and both attention variants."""
+
+    fields = ("u", "v", "p")
+    codec_format = UVP_CODEC

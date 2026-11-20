@@ -34,24 +34,31 @@ def triangle_fields(
 def physical_metrics(
     prediction: np.ndarray, raw: np.ndarray, target: np.ndarray, geometry: dict
 ) -> dict:
-    if prediction.shape != target.shape or target.ndim != 3 or target.shape[-1] != 2:
-        raise ValueError("metrics require aligned physical UV [frames, nodes, 2]")
+    if (
+        prediction.shape != target.shape
+        or raw.shape != target.shape
+        or target.ndim != 3
+        or target.shape[-1] not in (2, 3)
+    ):
+        raise ValueError("metrics require aligned physical UV or UVP fields")
     if not all(np.isfinite(item).all() for item in (prediction, raw, target)):
         raise ValueError("nonfinite prediction or reference; evaluation is invalid")
     prediction, raw, target = (
         np.asarray(item, dtype=np.float64) for item in (prediction, raw, target)
     )
     points, cells, labels = (geometry[key] for key in ("points", "cells", "node_type"))
-    pred_vorticity, pred_divergence, area = triangle_fields(prediction, points, cells)
-    true_vorticity, true_divergence, _ = triangle_fields(target, points, cells)
+    pred_vorticity, pred_divergence, area = triangle_fields(
+        prediction[..., :2], points, cells
+    )
+    true_vorticity, true_divergence, _ = triangle_fields(target[..., :2], points, cells)
     weights = np.zeros(len(points), dtype=np.float64)
     for vertex in range(3):
         np.add.at(weights, cells[:, vertex], area / 3)
     if np.any(weights <= 0):
         raise ValueError("every node must have positive incident triangle area")
-    error = prediction - target
+    error = prediction[..., :2] - target[..., :2]
     error_energy = float(np.sum(error**2 * weights[None, :, None]))
-    target_energy = float(np.sum(target**2 * weights[None, :, None]))
+    target_energy = float(np.sum(target[..., :2] ** 2 * weights[None, :, None]))
     triangle_denominator = area.sum() * len(target)
 
     def area_rms(values):
@@ -69,6 +76,17 @@ def physical_metrics(
         "predicted_divergence_rms": area_rms(pred_divergence),
         "reference_divergence_rms": area_rms(true_divergence),
     }
+    if target.shape[-1] == 3:
+        pressure = prediction[..., 2] - target[..., 2]
+        offset = np.sum(pressure * weights, axis=1, keepdims=True) / weights.sum()
+        measure = len(target) * weights.sum()
+        result.update(
+            p_mse=float(np.mean(pressure**2)),
+            pressure_raw_rmse=float(np.sqrt(np.sum(pressure**2 * weights) / measure)),
+            pressure_gauge_free_rmse=float(
+                np.sqrt(np.sum((pressure - offset) ** 2 * weights) / measure)
+            ),
+        )
     for name, mask in {
         "inlet": labels == 4,
         "wall": labels == 6,
@@ -79,7 +97,7 @@ def physical_metrics(
             float(np.sqrt(np.mean(error[:, mask] ** 2))) if mask.any() else None
         )
         result[f"{name}_raw_uv_rmse"] = (
-            float(np.sqrt(np.mean((raw[:, mask] - target[:, mask]) ** 2)))
+            float(np.sqrt(np.mean((raw[:, mask, :2] - target[:, mask, :2]) ** 2)))
             if mask.any()
             else None
         )
@@ -99,6 +117,9 @@ def aggregate(rows: list[dict], expected_indices: tuple[int, ...]) -> dict:
         valid = [value for value in values if value is not None]
         result[name] = float(np.mean(valid)) if valid else None
         result[name + "_count"] = len(valid)
-    if result["uv_mse_count"] != len(expected_indices):
-        raise ValueError("selection MSE cannot exclude an invalid trajectory")
+    required = ["uv_mse"]
+    if "uvp_total_loss" in result:
+        required.extend(("uvp_total_loss", "normalized_uvp_mse", "kl_unweighted"))
+    if any(result[name + "_count"] != len(expected_indices) for name in required):
+        raise ValueError("selection metrics require every evaluated trajectory")
     return result

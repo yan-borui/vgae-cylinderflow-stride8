@@ -17,6 +17,14 @@ def main() -> None:
     )
     prepare.add_argument("--data", type=Path, required=True)
     prepare.add_argument("--download-only", action="store_true")
+    position_data = commands.add_parser(
+        "prepare-position", help="prepare UVP graphs and Train wavelengths"
+    )
+    position_data.add_argument("--data", type=Path, required=True)
+    export = commands.add_parser(
+        "export-position", help="export the Validation-selected UVP weights"
+    )
+    export.add_argument("--run", type=Path, required=True)
     campaign = commands.add_parser(
         "campaign", help="create/status/confirm the fixed campaign"
     )
@@ -28,7 +36,9 @@ def main() -> None:
     environment.add_argument("--output", type=Path, required=True)
     train = commands.add_parser("train", help="official training and resume path")
     train.add_argument("--campaign", type=Path, required=True)
-    train.add_argument("--slot", type=int, required=True)
+    target = train.add_mutually_exclusive_group(required=True)
+    target.add_argument("--slot", type=int)
+    target.add_argument("--variant", choices=("plain", "rope"))
     train.add_argument("--data", type=Path, required=True)
     train.add_argument("--environment", type=Path, required=True)
     train.add_argument("--workers", type=int, default=0)
@@ -59,6 +69,14 @@ def main() -> None:
         from .data import prepare as prepare_data
 
         prepare_data(args.data, download_only=args.download_only)
+    elif args.command == "prepare-position":
+        from .position_data import prepare_position
+
+        prepare_position(args.data)
+    elif args.command == "export-position":
+        from .train import export_position
+
+        export_position(args.run)
     elif args.command == "campaign":
         from . import campaign as campaign_module
 
@@ -104,7 +122,8 @@ def main() -> None:
 
 def evaluate_selected(args) -> None:
     import torch
-    from .data import Dataset
+    from . import POSITION_PROTOCOL
+    from .data import Dataset, UVPDataset
     from .distributed import Context
     from .evaluate import evaluate, final_figures
     from .io import read_json, source_identity
@@ -117,8 +136,14 @@ def evaluate_selected(args) -> None:
         payload = torch.load(
             args.run / index["checkpoint"], map_location="cpu", weights_only=True
         )
-        data = Dataset(args.data)
         metadata = payload["metadata"]
+        if metadata["spec"]["protocol"] == POSITION_PROTOCOL:
+            from .train import check_position_selection
+
+            check_position_selection(payload, index)
+            data = UVPDataset(args.data)
+        else:
+            data = Dataset(args.data)
         if metadata["mode"] != "formal":
             raise ValueError(
                 "this command requires a formal run; acceptance artifacts remain separate"

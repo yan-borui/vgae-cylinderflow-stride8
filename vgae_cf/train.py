@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import time
 import traceback
+import uuid
 
 import numpy as np
 import torch
@@ -16,8 +17,11 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from dgn4cfd.loader import Collater
+from . import DIT_AUTOENCODER, POSITION_CHECKPOINT, POSITION_PROTOCOL, UVP_CODEC
 from .campaign import slot
-from .data import Dataset, EpochFrames, monitor_indices
+from .config import position_spec
+from .data import Dataset, EpochFrames, UVPDataset, monitor_indices
+from .position_data import SCALES_FILE
 from .distributed import Context, capture_rng, restore_rng, seed_everything
 from .evaluate import evaluate, final_figures
 from .io import file_lock, read_json, source_identity, write_json
@@ -61,23 +65,43 @@ def update_selection(
     state: dict, score: float, epoch: int, recipe: dict
 ) -> tuple[dict, bool]:
     if not math.isfinite(score):
-        raise ValueError("nonfinite Validation MSE is not a valid selection event")
+        raise ValueError("Validation selection requires a finite score")
     state = dict(state)
-    improved = state["best_mse"] is None or score < state["best_mse"]
+    uvp = recipe["selection"] == "validation24_uvp_total_loss"
+    best_key = "best_total_loss" if uvp else "best_mse"
+    improved = state[best_key] is None or score < state[best_key]
     if improved:
-        state.update(
-            best_mse=score, best_epoch=epoch, bad_evaluations=0, lr_bad_evaluations=0
-        )
+        state[best_key] = score
+        state.update(best_epoch=epoch, bad_evaluations=0, lr_bad_evaluations=0)
     else:
         state["bad_evaluations"] += 1
         state["lr_bad_evaluations"] += 1
-        if state["lr_bad_evaluations"] >= recipe["lr_patience"]:
+        if not uvp and state["lr_bad_evaluations"] >= recipe["lr_patience"]:
             state["learning_rate"] = max(
                 recipe["minimum_lr"], state["learning_rate"] * recipe["lr_factor"]
             )
             state["lr_bad_evaluations"] = 0
     state["valid_evaluations"] += 1
     return state, improved
+
+
+def reconstruction_sum(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    assignment: torch.Tensor,
+    graph_count: int,
+    data: Dataset,
+) -> tuple[torch.Tensor, int]:
+    if len(data.fields) == 3:
+        return (prediction - target).square().sum(), target.numel()
+    squared = (
+        ((prediction - target) * data.std.to(prediction.device)).square().mean(dim=1)
+    )
+    counts = torch.bincount(assignment, minlength=graph_count)
+    per_graph = (
+        squared.new_zeros(graph_count).scatter_add_(0, assignment, squared) / counts
+    )
+    return per_graph.sum(), graph_count
 
 
 def train_epoch(
@@ -97,7 +121,8 @@ def train_epoch(
         pin_memory=True,
         **options,
     )
-    totals = torch.zeros(4, dtype=torch.float64, device=context.device)
+    totals = torch.zeros(6, dtype=torch.float64, device=context.device)
+    sampled_frames = 0
     maximum_grad_norm = 0.0
     torch.cuda.synchronize(context.device)
     started = time.perf_counter()
@@ -106,30 +131,21 @@ def train_epoch(
         assignment, graph_count = graph.batch, graph.num_graphs
         optimizer.zero_grad(set_to_none=True)
         prediction, mean, logvar = model(graph)
-        squared = (
-            ((prediction - graph.target) * data.std.to(context.device))
-            .square()
-            .mean(dim=1)
+        reconstruction, count = reconstruction_sum(
+            prediction, graph.target, assignment, graph_count, data
         )
-        counts = torch.bincount(assignment, minlength=graph_count)
-        per_graph = (
-            torch.zeros(graph_count, device=context.device).scatter_add_(
-                0, assignment, squared
-            )
-            / counts
-        )
-        reconstruction_sum = per_graph.sum()
+        sampled_frames += graph_count
         kl_sum = -0.5 * (1 + logvar - mean.square() - logvar.exp()).sum()
         denominators = context.sum(
             torch.tensor(
-                [graph_count, mean.numel()],
+                [count, mean.numel()],
                 dtype=torch.float64,
                 device=context.device,
             )
         )
         # DDP averages parameter gradients across ranks: multiply each local numerator by W.
         loss = context.world * (
-            reconstruction_sum / denominators[0].float()
+            reconstruction / denominators[0].float()
             + spec["recipe"]["kl_weight"] * kl_sum / denominators[1].float()
         )
         finite = context.sum(torch.isfinite(loss).to(torch.int64))
@@ -145,10 +161,12 @@ def train_epoch(
         maximum_grad_norm = max(maximum_grad_norm, float(norm))
         totals += torch.stack(
             (
-                reconstruction_sum.detach().double(),
-                torch.tensor(float(graph_count), device=context.device),
+                reconstruction.detach().double(),
+                torch.tensor(float(count), device=context.device),
                 kl_sum.detach().double(),
                 torch.tensor(float(mean.numel()), device=context.device),
+                reconstruction.detach().double() / denominators[0],
+                kl_sum.detach().double() / denominators[1],
             )
         )
     torch.cuda.synchronize(context.device)
@@ -156,20 +174,33 @@ def train_epoch(
     totals = context.sum(totals).cpu().tolist()
     maximum_grad_norm = max(context.gather(maximum_grad_norm))
     expected = 24 if acceptance else 1000
-    if totals[1] != expected:
+    sampled_frames = sum(context.gather(sampled_frames))
+    if sampled_frames != expected:
         raise ValueError(
             "epoch must consume every selected trajectory once, without padding/dropping"
         )
+    # The paper's scheduler uses the arithmetic mean of global optimizer-batch losses.
+    if len(data.fields) == 3:
+        mse, kl = totals[4] / len(loader), totals[5] / len(loader)
+        metrics = {
+            "train_epoch_mean_normalized_uvp_mse": mse,
+            "train_epoch_mean_kl": kl,
+            "train_epoch_mean_total": mse + spec["recipe"]["kl_weight"] * kl,
+        }
+    else:
+        metrics = {
+            "train_sample_uv_mse": totals[0] / totals[1],
+            "train_sample_kl": totals[2] / totals[3],
+        }
     return {
+        **metrics,
         "epoch": epoch,
-        "sampled_frames": int(totals[1]),
+        "sampled_frames": sampled_frames,
         "optimizer_steps": len(loader),
-        "train_sample_uv_mse": totals[0] / totals[1],
-        "train_sample_kl": totals[2] / totals[3],
         "gradient_norm_max_before_clip": maximum_grad_norm,
         "train_seconds": elapsed,
         "training_gpu_seconds": context.world * elapsed,
-        "frames_per_second": totals[1] / elapsed,
+        "frames_per_second": sampled_frames / elapsed,
         "actual_global_tail": 8,
         "learning_rate": optimizer.param_groups[0]["lr"],
     }
@@ -189,7 +220,9 @@ def save_state(
 
     def save():
         payload = {
-            "format": "vgae_cf.training_checkpoint.v1",
+            "format": POSITION_CHECKPOINT
+            if metadata["spec"]["protocol"] == POSITION_PROTOCOL
+            else "vgae_cf.training_checkpoint.v1",
             "metadata": metadata,
             "model": {
                 name: tensor.detach().cpu()
@@ -208,12 +241,19 @@ def save_state(
             atomic_checkpoint(root / persistent, payload)
         atomic_checkpoint(root / "latest.pt", payload)
         if state["selection"]["best_checkpoint"] is not None:
+            selection = state["selection"]
+            metric = metadata["spec"]["recipe"]["selection"]
+            score = (
+                selection["best_total_loss"]
+                if "best_total_loss" in selection
+                else selection["best_mse"]
+            )
             write_json(
                 root / "best.json",
                 {
                     "checkpoint": state["selection"]["best_checkpoint"],
                     "epoch": state["selection"]["best_epoch"],
-                    "validation24_uv_mse": state["selection"]["best_mse"],
+                    metric: score,
                     "evaluation_directory": state["selection"]["best_evaluation"],
                 },
             )
@@ -222,17 +262,27 @@ def save_state(
 
 
 def export_codec(root: Path, model, metadata: dict, selection: dict) -> None:
+    weights = {
+        name: tensor.detach().cpu() for name, tensor in model.state_dict().items()
+    }
+    write_codec(root, weights, metadata, selection)
+
+
+def write_codec(root: Path, weights: dict, metadata: dict, selection: dict) -> None:
     normalization = metadata["data"]["manifest"]["train_only_normalization"]
+    spec = metadata["spec"]
+    position = spec["protocol"] == POSITION_PROTOCOL
+    fields = metadata["data"]["model_fields"]
     codec_metadata = {
         "architecture": metadata["spec"]["architecture"],
         "normalization": {
-            "field_mean": normalization["field_mean"][:2],
-            "field_std": normalization["field_std"][:2],
+            "field_mean": normalization["field_mean"][: len(fields)],
+            "field_std": normalization["field_std"][: len(fields)],
             "inlet_mean": normalization["inlet_mean"],
             "inlet_std": normalization["inlet_std"],
         },
-        "fields": ["u", "v"],
-        "field_axes": ["fine_node", "UV"],
+        "fields": fields,
+        "field_axes": ["fine_node", "".join(fields).upper()],
         "latent_axes": ["level_3_node", "channel"],
         "latent_standardized": False,
         "graph": {
@@ -260,18 +310,78 @@ def export_codec(root: Path, model, metadata: dict, selection: dict) -> None:
         "source_commit": metadata["source"]["commit"],
         "test_accessed": False,
     }
+    if position:
+        codec_metadata.update(
+            protocol=POSITION_PROTOCOL,
+            representation_id=selection["representation_id"],
+            latent_channels=spec["architecture"]["latent_node_features"],
+            condition_features=spec["architecture"]["fnns_width"],
+            checkpoint_selection_metric=spec["recipe"]["selection"],
+            training_activation_checkpointing=spec["recipe"][
+                "activation_checkpointing"
+            ],
+            boundary="inlet and wall UV from stored frame 0; pressure is predicted everywhere",
+            position_scales=spec["position_scales"],
+        )
+        atomic_checkpoint(
+            root / "dit_autoencoder.pt",
+            {
+                "format": DIT_AUTOENCODER,
+                "representation_id": selection["representation_id"],
+                "arch": spec["architecture"],
+                "weights": weights,
+                "normalization": normalization,
+                "dataset_revision": metadata["data"]["dataset_revision"],
+                "data_identity": metadata["data"],
+                "config_id": spec["config_id"],
+                "seed": spec["seed"],
+                "mode": metadata["mode"],
+                "checkpoint_selection": selection,
+                "checkpoint_selection_metric": spec["recipe"]["selection"],
+                "source": metadata["source"],
+                "metadata": codec_metadata,
+                "test_accessed": False,
+            },
+        )
     atomic_checkpoint(
         root / "codec.pt",
         {
-            "format": "vgae_cf.codec.v1",
+            "format": UVP_CODEC if position else "vgae_cf.codec.v1",
             "metadata": codec_metadata,
-            "model": {
-                name: tensor.detach().cpu()
-                for name, tensor in model.state_dict().items()
-            },
+            "model": weights,
         },
     )
     write_json(root / "codec_metadata.json", codec_metadata)
+
+
+def check_position_selection(payload: dict, index: dict) -> None:
+    selection = payload["state"]["selection"]
+    if (
+        payload.get("format") != POSITION_CHECKPOINT
+        or payload["metadata"]["spec"]["protocol"] != POSITION_PROTOCOL
+        or payload["state"]["epoch"] != index["epoch"]
+        or index["checkpoint"] != selection["best_checkpoint"]
+        or index["epoch"] != selection["best_epoch"]
+        or index["validation24_uvp_total_loss"] != selection["best_total_loss"]
+        or not selection.get("representation_id")
+    ):
+        raise ValueError(
+            "best.json does not identify the Validation24-selected UVP weights"
+        )
+
+
+def export_position(root: Path) -> None:
+    if not (root / "best.json").is_file():
+        raise FileNotFoundError(f"no selected checkpoint in {root}")
+    with file_lock(root):
+        index = read_json(root / "best.json")
+        saved = torch.load(
+            root / index["checkpoint"], map_location="cpu", weights_only=True
+        )
+        check_position_selection(saved, index)
+        write_codec(
+            root, saved["model"], saved["metadata"], saved["state"]["selection"]
+        )
 
 
 def run(args) -> None:
@@ -281,13 +391,21 @@ def run(args) -> None:
     started = time.perf_counter()
     locks = ExitStack()
     try:
-        environment = context.verify_environment(args.environment)
-        spec, plan = context.primary_call(lambda: slot(Path(args.campaign), args.slot))
+        position = args.variant is not None
+        environment = context.verify_environment(args.environment, register=position)
         source = source_identity()
-        if source["files"] != plan["source"]["files"]:
-            raise ValueError(
-                "source changed since campaign creation; preserve the registered source snapshot"
+        if position:
+            spec = context.primary_call(
+                lambda: position_spec(args.variant, read_json(args.data / SCALES_FILE))
             )
+        else:
+            spec, plan = context.primary_call(
+                lambda: slot(Path(args.campaign), args.slot)
+            )
+            if source["files"] != plan["source"]["files"]:
+                raise ValueError("source changed since campaign creation")
+        metric_name = "uvp_total_loss" if position else "uv_mse"
+        best_key = "best_total_loss" if position else "best_mse"
         acceptance = args.mode == "acceptance"
         root = (
             Path(args.acceptance_root) / spec["id"]
@@ -296,7 +414,20 @@ def run(args) -> None:
         )
         root = root.expanduser().resolve()
         context.primary_call(lambda: locks.enter_context(file_lock(root)) and None)
-        if context.primary_call(lambda: (root / "result.json").exists()):
+
+        def already_complete():
+            result_file = root / "result.json"
+            if not result_file.is_file():
+                return False
+            if position:
+                completed = read_json(result_file)
+                if completed["spec"] != spec or completed["mode"] != args.mode:
+                    raise ValueError(
+                        "completed run uses a different position configuration"
+                    )
+            return True
+
+        if context.primary_call(already_complete):
             if context.primary:
                 print(
                     f"{spec['id']} is already complete; no training was launched",
@@ -332,8 +463,15 @@ def run(args) -> None:
                 {"time": utc_now(), "resume": args.resume, "mode": args.mode},
             )
         )
-        data = Dataset(args.data)
-        if not (data.directory / "graph_inventory.json").is_file():
+        data = UVPDataset(args.data) if position else Dataset(args.data)
+        if (
+            position
+            and spec["position_scales"]["graph_identity"] != data.graph_identity()
+        ):
+            raise ValueError(
+                "Train wavelength calibration differs from the prepared graphs"
+            )
+        if not (data.directory / data.inventory_file).is_file():
             raise ValueError(
                 "run prepare first to freeze and persist the shared graph hierarchy"
             )
@@ -348,7 +486,10 @@ def run(args) -> None:
         def bind_execution_contract():
             campaign_root = Path(args.campaign)
             contract = {"environment": environment, "data": data.identity()}
-            with file_lock(campaign_root):
+            if position:
+                contract["source_files"] = source["files"]
+                contract["position_scales"] = spec["position_scales"]
+            with file_lock(campaign_root, wait=True):
                 destination = campaign_root / "execution_contract.json"
                 if destination.exists():
                     if read_json(destination) != contract:
@@ -361,7 +502,13 @@ def run(args) -> None:
         context.primary_call(bind_execution_contract)
         context.primary_call(lambda: write_json(attempt / "metadata.json", metadata))
         seed_everything(spec["seed"])
-        model = build_model(spec["architecture"], context.device)
+        model = build_model(
+            spec["architecture"],
+            context.device,
+            activation_checkpointing=spec["recipe"].get(
+                "activation_checkpointing", False
+            ),
+        )
         distributed_model = DistributedDataParallel(
             model, device_ids=[context.local_rank], broadcast_buffers=True
         )
@@ -372,6 +519,16 @@ def run(args) -> None:
             eps=spec["recipe"]["eps"],
             weight_decay=0,
         )
+        scheduler = None
+        if position:
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode="min",
+                factor=spec["recipe"]["lr_factor"],
+                patience=spec["recipe"]["lr_patience"],
+                min_lr=spec["recipe"]["minimum_lr"],
+                eps=0.0,
+            )
         seed_everything(spec["seed"] * 1000 + context.rank)
         state = {
             "epoch": 0,
@@ -383,7 +540,7 @@ def run(args) -> None:
             "history": [],
             "peak_memory": [0] * 4,
             "selection": {
-                "best_mse": None,
+                best_key: None,
                 "best_epoch": None,
                 "best_checkpoint": None,
                 "best_evaluation": None,
@@ -405,6 +562,8 @@ def run(args) -> None:
             model.load_state_dict(saved["model"], strict=True)
             optimizer.load_state_dict(saved["optimizer"])
             state = saved["state"]
+            if scheduler is not None:
+                scheduler.load_state_dict(state["scheduler"])
             if (
                 saved["data_cursor"]["next_epoch"] != state["epoch"] + 1
                 or saved["data_cursor"]["next_batch"] != 0
@@ -424,7 +583,7 @@ def run(args) -> None:
         train_indices = monitor_indices(data.splits["train"], count)
         validation_indices = monitor_indices(data.splits["validation"], count)
         maximum_epochs = 2 if acceptance else spec["recipe"]["maximum_epochs"]
-        minimum_epochs = 1 if acceptance else spec["recipe"]["minimum_epochs"]
+        minimum_epochs = 1 if acceptance else spec["recipe"].get("minimum_epochs", 1)
         for epoch in range(state["epoch"] + 1, maximum_epochs + 1):
             if state["phase"] != "training":
                 break
@@ -438,6 +597,11 @@ def run(args) -> None:
                 args.workers,
                 acceptance,
             )
+            if scheduler is not None:
+                scheduler.step(row["train_epoch_mean_total"])
+                state["scheduler"] = scheduler.state_dict()
+                state["selection"]["learning_rate"] = optimizer.param_groups[0]["lr"]
+                row["next_learning_rate"] = optimizer.param_groups[0]["lr"]
             state["epoch"] = epoch
             state["exposures"] += row["sampled_frames"]
             state["optimizer_steps"] += row["optimizer_steps"]
@@ -467,18 +631,27 @@ def run(args) -> None:
                 )
                 state["selection"], improved = update_selection(
                     state["selection"],
-                    validation["metrics"]["uv_mse"],
+                    validation["metrics"][metric_name],
                     epoch,
                     spec["recipe"],
                 )
                 persistent = f"checkpoints/{evaluation_root.name}.pt"
                 if improved:
+                    if position:
+                        state["selection"]["representation_id"] = context.primary_call(
+                            lambda: str(uuid.uuid4())
+                        )
                     state["selection"]["best_checkpoint"] = persistent
                     state["selection"]["best_evaluation"] = evaluation_root.relative_to(
                         root
                     ).as_posix()
                 for group in optimizer.param_groups:
                     group["lr"] = state["selection"]["learning_rate"]
+                if position:
+                    row["train24_uvp_total_loss"] = train_result["metrics"][metric_name]
+                    row["validation24_uvp_total_loss"] = validation["metrics"][
+                        metric_name
+                    ]
                 row.update(
                     train24_uv_mse=train_result["metrics"]["uv_mse"],
                     validation24_uv_mse=validation["metrics"]["uv_mse"],
@@ -486,16 +659,22 @@ def run(args) -> None:
                     improved=improved,
                     next_learning_rate=state["selection"]["learning_rate"],
                 )
-            should_stop = (
-                epoch >= minimum_epochs
-                and state["selection"]["bad_evaluations"]
-                >= spec["recipe"]["early_stop_patience"]
-            )
+            if position:
+                should_stop = (
+                    optimizer.param_groups[0]["lr"]
+                    < spec["recipe"]["stopping_learning_rate"]
+                )
+                stop_reason = "converged_learning_rate"
+            else:
+                should_stop = (
+                    epoch >= minimum_epochs
+                    and state["selection"]["bad_evaluations"]
+                    >= spec["recipe"]["early_stop_patience"]
+                )
+                stop_reason = "early_stopping"
             if epoch == maximum_epochs or should_stop:
                 state["phase"] = "final_evaluation"
-                state["stop_reason"] = (
-                    "early_stopping" if should_stop else "maximum_epochs"
-                )
+                state["stop_reason"] = stop_reason if should_stop else "maximum_epochs"
             state["history"].append(row)
             current_peaks = context.gather(
                 torch.cuda.max_memory_allocated(context.device)
@@ -514,14 +693,19 @@ def run(args) -> None:
                         "status": state["phase"],
                         "epoch": epoch,
                         "updated": utc_now(),
-                        "best_validation24_uv_mse": state["selection"]["best_mse"],
+                        "best_validation24_" + metric_name: state["selection"][
+                            best_key
+                        ],
                         "exposures": state["exposures"],
                     },
                 )
             )
             if context.primary:
+                train_metric = (
+                    "train_epoch_mean_total" if position else "train_sample_uv_mse"
+                )
                 print(
-                    f"epoch={epoch} loss={row['train_sample_uv_mse']:.8g} best={state['selection']['best_mse']} lr={optimizer.param_groups[0]['lr']:.3g}",
+                    f"epoch={epoch} {train_metric}={row[train_metric]:.8g} best_{metric_name}={state['selection'][best_key]} lr={optimizer.param_groups[0]['lr']:.3g}",
                     flush=True,
                 )
             if (
@@ -545,6 +729,10 @@ def run(args) -> None:
             root / selection["best_checkpoint"], map_location="cpu", weights_only=True
         )
         model.load_state_dict(selected["model"], strict=True)
+        if position:
+            check_position_selection(selected, read_json(root / "best.json"))
+        export_metadata = selected["metadata"]
+        export_selection = selected["state"]["selection"] if position else selection
         del selected
         final_root = Path(
             context.primary_call(
@@ -556,7 +744,9 @@ def run(args) -> None:
             model, data, final_indices, context, final_root, save_fields=True
         )
         context.primary_call(lambda: final_figures(final_result, final_root))
-        context.primary_call(lambda: export_codec(root, model, metadata, selection))
+        context.primary_call(
+            lambda: export_codec(root, model, export_metadata, export_selection)
+        )
         final_peaks = context.gather(torch.cuda.max_memory_allocated(context.device))
         state["peak_memory"] = [
             max(a, b) for a, b in zip(state["peak_memory"], final_peaks)

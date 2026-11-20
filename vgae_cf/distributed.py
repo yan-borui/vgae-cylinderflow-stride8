@@ -199,8 +199,18 @@ class Context:
             "cudnn_benchmark": False,
         }
 
-    def verify_environment(self, expected_file) -> dict:
+    def verify_environment(self, expected_file, *, register: bool = False) -> dict:
         actual = self.environment()
+        if register:
+            from .io import write_json
+            from .portable_lock import DirectoryLock
+
+            def register_profile():
+                with DirectoryLock(str(expected_file) + ".register", wait=True):
+                    if not expected_file.exists():
+                        write_json(expected_file, actual)
+
+            self.primary_call(register_profile)
         expected = self.primary_call(lambda: read_json(expected_file))
         if actual != expected:
             raise RuntimeError(
