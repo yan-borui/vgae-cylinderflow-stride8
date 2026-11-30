@@ -1,6 +1,6 @@
 **Test 评测：**[官方下载、1+64 转换与完整 Test100 入口](TEST.md)。
 
-[三组实验的四卡启动、恢复与配对评测](https://github.com/yan-borui/graph-dit-cylinderflow-stride8/blob/feature/airfoil-remesh/MESH_EXPERIMENTS.md) · 本仓库的 Airfoil 入口为 `bash scripts/airfoil_mesh.sh fixed|remesh train`。
+[三组实验的四卡启动、恢复与配对评测](https://github.com/yan-borui/graph-dit-cylinderflow-stride8/blob/feature/airfoil-remesh/MESH_EXPERIMENTS.md) · 本仓库的 Airfoil 入口为 `bash scripts/airfoil_mesh.sh remesh train`。
 
 # GLaDiT VGAE · Airfoil UVP
 
