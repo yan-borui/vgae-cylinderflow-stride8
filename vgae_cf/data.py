@@ -11,15 +11,14 @@ import numpy as np
 import torch
 from torch_geometric.utils import coalesce
 
+from airfoil_data.mesh import REVISION as DATA_REVISION
 from dgn4cfd.graph import Graph
 from dgn4cfd.transforms import AddDirichletMask, MeshCoarsening, ScaleEdgeAttr
 from .io import read_json, write_json
 
-
 DATA_REPOSITORY = "dm-meshgraphnets/airfoil"
-DATA_REVISION = "airfoil.uvp.stride8.first75.v1"
-DATA_FILE = "airfoil_stride8_75frames.h5"
-MANIFEST_FILE = "airfoil_stride8_75frames_manifest.json"
+DATA_FILE = "airfoil_stride8_65frames.h5"
+MANIFEST_FILE = "airfoil_stride8_65frames_manifest.json"
 FORMAT = "dgn4cfd.mgn_airfoil_uvp_temporal_stride.v1"
 GRAPH_FORMAT = "airfoil.uvp_graph_hierarchy.v1"
 
@@ -33,7 +32,7 @@ def monitor_indices(indices: tuple[int, ...], count: int = 24) -> tuple[int, ...
 
 def sampled_frame(seed: int, epoch: int, trajectory: int) -> int:
     generator = np.random.default_rng(np.random.SeedSequence([seed, epoch, trajectory]))
-    return int(generator.integers(0, 75))
+    return int(generator.integers(0, 65))
 
 
 class Dataset:
@@ -44,16 +43,18 @@ class Dataset:
         self.dataset_file = self.directory / DATA_FILE
         self.manifest = read_json(self.directory / MANIFEST_FILE)
         m = self.manifest
-        if m.get("format") != FORMAT or m.get("frames") != 75:
-            raise ValueError("expected the released 75-frame stride-8 manifest")
+        if m.get("dataset_revision") != DATA_REVISION:
+            raise ValueError("Airfoil dataset belongs to a different mesh variant")
+        if m.get("format") != FORMAT or m.get("frames") != 65:
+            raise ValueError("expected the released 65-frame stride-8 manifest")
         if m.get("temporal_stride") != 8 or not np.isclose(
             m.get("frame_dt", 0), 0.0016
         ):
             raise ValueError("expected stride=8 and dt=0.0016")
         if m.get("phase_offset", 0) != 0 or m.get("phase_augmentation", False):
             raise ValueError("only phase-zero data are supported")
-        if m.get("source_frame_indices") != list(range(0, 600, 8)):
-            raise ValueError("stored frames must correspond to raw 0,8,...,592")
+        if m.get("source_frame_indices") != list(range(0, 513, 8)):
+            raise ValueError("stored frames must correspond to raw 0,8,...,512")
         if m.get("test_accessed") not in (False, None):
             raise ValueError("the dataset must keep Test sealed")
         self.splits = {key: tuple(value) for key, value in m["splits"].items()}
@@ -82,7 +83,7 @@ class Dataset:
         with h5py.File(self.dataset_file, "r") as handle:
             required = {
                 "format": FORMAT,
-                "frames": 75,
+                "frames": 65,
                 "temporal_stride": 8,
                 "phase_offset": 0,
                 "phase_augmentation": False,
@@ -97,8 +98,8 @@ class Dataset:
                 )
             for index in self.splits["train"] + self.splits["validation"]:
                 group = handle[f"trajectory_{index:04d}"]
-                if group["uvp"].shape[0] != 75 or group["uvp"].shape[-1] != 3:
-                    raise ValueError("stored fields must have shape [75,N,3]")
+                if group["uvp"].shape[0] != 65 or group["uvp"].shape[-1] != 3:
+                    raise ValueError("stored fields must have shape [65,N,3]")
                 if group["mesh_pos"].shape != (group["uvp"].shape[1], 2):
                     raise ValueError("mesh and field node counts disagree")
                 if group.attrs.get("source_split") != (
@@ -132,8 +133,8 @@ class Dataset:
 
     def read_uvp(self, index: int, start: int = 0, stop: int = 65) -> np.ndarray:
         self._check_index(index)
-        if not 0 <= start < stop <= 75:
-            raise ValueError("field access must remain within stored frames 0..74")
+        if not 0 <= start < stop <= 65:
+            raise ValueError("field access must remain within stored frames 0..64")
         with h5py.File(self.dataset_file, "r") as handle:
             values = np.asarray(
                 handle[f"trajectory_{index:04d}/uvp"][start:stop, :, :],
