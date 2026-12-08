@@ -696,18 +696,10 @@ class VGAE(Model):
         if arch.get("cond_norm") == "layernorm":
             for name in ("node_bn_list", "edge_bn_list"):
                 original = getattr(self.cond_encoder, name)
-                setattr(
-                    self.cond_encoder,
-                    name,
-                    nn.ModuleList(
-                        nn.LayerNorm(self.fnns_width, elementwise_affine=False)
-                        for _ in original
-                    ),
-                )
+                setattr(self.cond_encoder, name, nn.ModuleList(
+                    nn.LayerNorm(self.fnns_width, elementwise_affine=False) for _ in original))
         if arch.get("cond_scale_init") is not None:
-            self.node_decoder.cond_scales = nn.Parameter(
-                torch.full((self.num_scales,), float(arch["cond_scale_init"]))
-            )
+            self.node_decoder.cond_scales = nn.Parameter(torch.full((self.num_scales,), float(arch["cond_scale_init"])))
         self.node_encoder.logvar_bounds = arch.get("logvar_clamp")
         with torch.no_grad():
             if arch.get("eye_residual", False):
@@ -717,8 +709,8 @@ class VGAE(Model):
                         nn.init.eye_(module.edge_linear)
             if arch.get("logvar_init_bias") is not None:
                 head = self.node_encoder.out_layers[-1]
-                head.weight[self.latent_node_features :].mul_(0.1)
-                head.bias[self.latent_node_features :].fill_(arch["logvar_init_bias"])
+                head.weight[self.latent_node_features:].mul_(0.1)
+                head.bias[self.latent_node_features:].fill_(arch["logvar_init_bias"])
 
     @property
     def num_fields(self) -> int:
