@@ -1,3 +1,5 @@
+**[统一 VGAE 四卡训练、续训、导出和 Test100](UNIFIED_VGAE.md)**。本分支请使用该入口。下文为基线历史说明。
+
 **Test 评测：**[官方下载、1+64 转换与完整 Test100 入口](TEST.md)。
 
 # VGAE · CylinderFlow stride-8 · 四卡扩容

@@ -1,4 +1,4 @@
-"""Pinned Train/Validation data, UV-only fields and unchanged mesh coarsening."""
+"""Pinned Train/Validation UVP fields and unchanged mesh coarsening."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ DATA_REVISION = "8eae2c7a697e7d01f3b98f4d642ea476784df84a"
 DATA_FILE = "cylinderflow_stride8_75frames.h5"
 MANIFEST_FILE = "cylinderflow_stride8_75frames_manifest.json"
 FORMAT = "dgn4cfd.mgn_cylinderflow_temporal_stride.v1"
-GRAPH_FORMAT = "cylinderflow.uv_graph_hierarchy.v1"
+GRAPH_FORMAT = "cylinderflow.uvp_graph_hierarchy.v1"
 
 
 def monitor_indices(indices: tuple[int, ...], count: int = 24) -> tuple[int, ...]:
@@ -65,23 +65,19 @@ class Dataset:
                 "only the official Train 0..999 / Validation 1000..1099 split is supported"
             )
         self.normalization = copy.deepcopy(m["train_only_normalization"])
-        self.mean = torch.tensor(
-            self.normalization["field_mean"][:2], dtype=torch.float32
-        )
-        self.std = torch.tensor(
-            self.normalization["field_std"][:2], dtype=torch.float32
-        )
+        self.mean = torch.tensor(self.normalization["field_mean"], dtype=torch.float32)
+        self.std = torch.tensor(self.normalization["field_std"], dtype=torch.float32)
         if (
-            self.mean.shape != (2,)
-            or self.std.shape != (2,)
+            self.mean.shape != (3,)
+            or self.std.shape != (3,)
             or not torch.isfinite(self.mean).all()
         ):
-            raise ValueError("invalid Train UV normalization")
+            raise ValueError("invalid Train UVP normalization")
         if not torch.isfinite(self.std).all() or (self.std <= 0).any():
-            raise ValueError("invalid Train UV standard deviation")
+            raise ValueError("invalid Train UVP standard deviation")
         if float(self.normalization["inlet_std"]) <= 0:
             raise ValueError("invalid inlet normalization")
-        self.graph_directory = self.directory / "uv_graphs"
+        self.graph_directory = self.directory / "uvp_graphs"
         self._graphs: dict[int, Graph] = {}
         with h5py.File(self.dataset_file, "r") as handle:
             required = {
@@ -116,7 +112,7 @@ class Dataset:
             "dataset_revision": DATA_REVISION,
             "dataset_bytes": self.dataset_file.stat().st_size,
             "manifest": self.manifest,
-            "model_fields": ["u", "v"],
+            "model_fields": ["u", "v", "p"],
             "coarse_level": 3,
             "graph_format": GRAPH_FORMAT,
             "test_accessed": False,
@@ -134,17 +130,17 @@ class Dataset:
             "format": GRAPH_FORMAT,
         }
 
-    def read_uv(self, index: int, start: int = 0, stop: int = 65) -> np.ndarray:
+    def read_uvp(self, index: int, start: int = 0, stop: int = 65) -> np.ndarray:
         self._check_index(index)
         if not 0 <= start < stop <= 75:
             raise ValueError("field access must remain within stored frames 0..74")
         with h5py.File(self.dataset_file, "r") as handle:
             values = np.asarray(
-                handle[f"trajectory_{index:04d}/uvp"][start:stop, :, :2],
+                handle[f"trajectory_{index:04d}/uvp"][start:stop, :, :],
                 dtype=np.float32,
             )
         if not np.isfinite(values).all():
-            raise ValueError(f"nonfinite UV reference: trajectory {index}")
+            raise ValueError(f"nonfinite UVP reference: trajectory {index}")
         return values
 
     def geometry(self, index: int) -> dict:
@@ -218,13 +214,13 @@ class Dataset:
                     (len(points), 1), float(inlet), dtype=torch.float32
                 )
                 graph = ScaleEdgeAttr(0.15)(graph)
-                graph = AddDirichletMask(2, [0, 1], [2, 4])(graph)
+                graph = AddDirichletMask(3, [0, 1], [2, 4])(graph)
                 graph = MeshCoarsening(
                     num_scales=5,
                     rel_pos_scaling=[0.15, 0.3, 0.6, 1.2, 2.4],
                     scalar_rel_pos=True,
                 )(graph)
-                initial = torch.from_numpy(self.read_uv(index, 0, 1)[0])
+                initial = torch.from_numpy(self.read_uvp(index, 0, 1)[0])
                 graph.boundary_values = torch.where(
                     graph.dirichlet_mask,
                     (initial - self.mean) / self.std,
@@ -238,7 +234,7 @@ class Dataset:
 
     def frame(self, index: int, frame: int) -> Graph:
         graph = self.static_graph(index)
-        field = torch.from_numpy(self.read_uv(index, frame, frame + 1)[0])
+        field = torch.from_numpy(self.read_uvp(index, frame, frame + 1)[0])
         graph.target = (field - self.mean) / self.std
         graph.field = graph.target.clone()
         graph.trajectory_id = torch.tensor([index], dtype=torch.long)
