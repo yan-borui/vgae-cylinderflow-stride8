@@ -156,7 +156,7 @@ def train_epoch(
     maximum_grad_norm = max(context.gather(maximum_grad_norm))
     sampled_frames = sum(context.gather(sampled_frames))
     epoch_loss_sum = sum(context.gather(epoch_loss_sum)) / context.world
-    expected = 24 if acceptance else 1000
+    expected = 24 if acceptance else len(data.splits["train"])
     if sampled_frames != expected:
         raise ValueError(
             "epoch must consume every selected trajectory once, without padding/dropping"
@@ -211,7 +211,10 @@ def save_state(
         if persistent is not None:
             atomic_checkpoint(root / persistent, payload)
         atomic_checkpoint(root / "latest.pt", payload)
-        if state["selection"]["best_checkpoint"] is not None:
+        if (
+            "ema_active" not in state
+            and state["selection"]["best_checkpoint"] is not None
+        ):
             write_json(
                 root / "best.json",
                 {

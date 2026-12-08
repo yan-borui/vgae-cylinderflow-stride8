@@ -26,8 +26,9 @@ def evaluate(
     directory: Path,
     *,
     save_fields: bool = False,
+    temporal_diagnostics: bool = False,
 ) -> dict:
-    """Equal trajectory weighting, all stored frames 1..64, eval-mode BN."""
+    """Equal trajectory weighting, all stored frames 1..64, evaluation mode."""
     context.primary_call(lambda: directory.mkdir(parents=True, exist_ok=True))
     was_training = model.training
     model.eval()
@@ -73,7 +74,43 @@ def evaluate(
                 prediction = np.stack(predictions)
                 raw = np.stack(raw_predictions)
                 total, reconstruction, kl = np.mean(losses, axis=0)
+                roundtrip = None
+                if index not in data.splits.get("train", ()):
+                    import h5py
+                    from airfoil_data.mesh import VARIANT, transfer
+
+                    if VARIANT == "remesh":
+                        with h5py.File(data.dataset_file, "r") as handle:
+                            original = handle[f"trajectory_{index:04d}/reference"]
+                            mapping = (
+                                original["inverse_vertices"][:],
+                                original["inverse_weights"][:],
+                            )
+                            geometry.update(
+                                points=original["mesh_pos"][:],
+                                cells=original["cells"][:],
+                            )
+                            truth = original["uvp"][1:65]
+                        roundtrip = transfer(reference, *mapping)
+                        reference = truth
+                        prediction = transfer(prediction, *mapping)
+                        raw = transfer(raw, *mapping)
                 metrics = physical_metrics(prediction, raw, reference, geometry)
+                if roundtrip is not None:
+                    errors = physical_metrics(roundtrip, roundtrip, reference, geometry)
+                    metrics.update(
+                        {"roundtrip_" + key: value for key, value in errors.items()}
+                    )
+                temporal = None
+                if temporal_diagnostics:
+                    from .repair_metrics import frame_statistics
+
+                    field_std = data.std.numpy().astype(np.float64)
+                    temporal = frame_statistics(prediction, reference, field_std)
+                    for k, channel in enumerate("uvp"):
+                        metrics[channel + "_normalized_mse"] = (
+                            metrics[channel + "_mse"] / field_std[k] ** 2
+                        )
                 metrics.update(
                     uvp_total_loss=float(total),
                     normalized_uvp_mse=float(reconstruction),
@@ -91,6 +128,8 @@ def evaluate(
                     "decode_seconds": decode_seconds,
                     "metrics": metrics,
                 }
+                if temporal is not None:
+                    row["temporal"] = temporal
                 write_json(directory / f"trajectory_{index:04d}.json", row)
                 if save_fields:
                     destination = directory / f"trajectory_{index:04d}.npz"
@@ -136,6 +175,10 @@ def evaluate(
             "timing": "synchronized CUDA wall time; single graph; encoder includes condition encoder; no I/O",
             "test_accessed": False,
         }
+        if temporal_diagnostics:
+            from .repair_metrics import summarize_frames
+
+            result["frame_comparison"] = summarize_frames(rows)
         context.primary_call(lambda: write_json(directory / "summary.json", result))
         return result
     finally:
