@@ -26,8 +26,9 @@ def evaluate(
     directory: Path,
     *,
     save_fields: bool = False,
+    temporal_diagnostics: bool = False,
 ) -> dict:
-    """Equal trajectory weighting, all stored frames 1..64, eval-mode BN."""
+    """Equal trajectory weighting, all stored frames 1..64, evaluation mode."""
     context.primary_call(lambda: directory.mkdir(parents=True, exist_ok=True))
     was_training = model.training
     model.eval()
@@ -74,6 +75,16 @@ def evaluate(
                 raw = np.stack(raw_predictions)
                 total, reconstruction, kl = np.mean(losses, axis=0)
                 metrics = physical_metrics(prediction, raw, reference, geometry)
+                temporal = None
+                if temporal_diagnostics:
+                    from .repair_metrics import frame_statistics
+
+                    field_std = data.std.numpy().astype(np.float64)
+                    temporal = frame_statistics(prediction, reference, field_std)
+                    for k, channel in enumerate("uvp"):
+                        metrics[channel + "_normalized_mse"] = (
+                            metrics[channel + "_mse"] / field_std[k] ** 2
+                        )
                 metrics.update(
                     uvp_total_loss=float(total),
                     normalized_uvp_mse=float(reconstruction),
@@ -91,6 +102,8 @@ def evaluate(
                     "decode_seconds": decode_seconds,
                     "metrics": metrics,
                 }
+                if temporal is not None:
+                    row["temporal"] = temporal
                 write_json(directory / f"trajectory_{index:04d}.json", row)
                 if save_fields:
                     destination = directory / f"trajectory_{index:04d}.npz"
@@ -143,6 +156,10 @@ def evaluate(
             "timing": "synchronized CUDA wall time; single graph; encoder includes condition encoder; no I/O",
             "test_accessed": False,
         }
+        if temporal_diagnostics:
+            from .repair_metrics import summarize_frames
+
+            result["frame_comparison"] = summarize_frames(rows)
         context.primary_call(lambda: write_json(directory / "summary.json", result))
         return result
     finally:

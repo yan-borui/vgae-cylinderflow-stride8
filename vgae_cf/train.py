@@ -213,7 +213,10 @@ def save_state(
         if persistent is not None:
             atomic_checkpoint(root / persistent, payload)
         atomic_checkpoint(root / "latest.pt", payload)
-        if state["selection"]["best_checkpoint"] is not None:
+        if (
+            "ema_active" not in state
+            and state["selection"]["best_checkpoint"] is not None
+        ):
             write_json(
                 root / "best.json",
                 {

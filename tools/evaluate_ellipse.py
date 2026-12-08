@@ -29,7 +29,10 @@ def main() -> None:
     try:
         environment = context.verify_environment(args.environment)
         selected = context.primary_call(lambda: read_json(args.run / "best.json"))
-        checkpoint = args.run / selected["checkpoint"]
+        endpoint = read_json(args.run / "endpoint.json")["selection"]
+        if selected["checkpoint"] != "best.pt" or selected["kind"] != endpoint["kind"]:
+            raise ValueError("Expected the fixed winner")
+        checkpoint = args.run / "best.pt"
         payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
         metadata = payload["metadata"]
         if (
@@ -39,15 +42,14 @@ def main() -> None:
             raise ValueError("Test reconstruction requires the matching UVP checkpoint")
         selection = payload["state"]["selection"]
         if (
-            selected["checkpoint"] != selection["best_checkpoint"]
+            selection != endpoint
             or selected["epoch"] != selection["best_epoch"]
-            or selected["selection_validation100_uvp_total_loss"]
-            != selection["best_total_loss"]
+            or selected["validation100_uvp_total_loss"] != selection["best_total_loss"]
         ):
             raise ValueError(
                 "best.json differs from the stored Validation UVP selection"
             )
-        training = Dataset(args.data)
+        training = Dataset(args.data, include_test=args.split == "test")
         if (
             metadata["mode"] != "formal"
             or metadata["environment"] != environment
@@ -74,7 +76,13 @@ def main() -> None:
         model.load_state_dict(payload["model"], strict=True)
         del payload
         summary = evaluate(
-            model, data, data.splits[args.split], context, args.output, save_fields=True
+            model,
+            data,
+            data.splits[args.split],
+            context,
+            args.output,
+            save_fields=True,
+            temporal_diagnostics=True,
         )
         summary.update(identity)
         context.primary_call(lambda: write_json(args.output / "summary.json", summary))

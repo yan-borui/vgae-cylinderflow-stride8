@@ -106,8 +106,7 @@ def build_model(
     for module in model.modules():
         if isinstance(module, InteractionNetwork):
             module.activation_checkpointing = activation_checkpointing
-    # Match global-batch normalization across the four shards.
-    return torch.nn.SyncBatchNorm.convert_sync_batchnorm(model).to(device)
+    return model.to(device)
 
 
 class UVPCodec:

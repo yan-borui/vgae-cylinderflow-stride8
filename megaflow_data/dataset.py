@@ -33,12 +33,21 @@ def edges_from_cells(
 
 
 class Dataset:
-    def __init__(self, dataset: str | Path, manifest: str | Path, debug: bool = False):
+    def __init__(
+        self,
+        dataset: str | Path,
+        manifest: str | Path,
+        debug: bool = False,
+        *,
+        include_test: bool = True,
+    ):
         self.dataset = Path(dataset).expanduser().resolve(strict=True)
         self.manifest_file = Path(manifest).expanduser().resolve(strict=True)
         self.manifest = json.loads(self.manifest_file.read_text())
         validate_manifest(self.manifest)
         self.splits, self.debug = splits(), debug
+        if not include_test:
+            del self.splits["test"]
         self.graph_cache: Path | None = None
         self._static: dict[int, dict] = {}
         self._ids = {case for ids in self.splits.values() for case in ids}

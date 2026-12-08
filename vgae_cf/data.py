@@ -40,12 +40,14 @@ def sampled_frame(seed: int, epoch: int, trajectory: int) -> int:
 class Dataset:
     """Read published Ellipse IDs; each stage explicitly selects its split."""
 
-    def __init__(self, directory: str | Path):
+    def __init__(self, directory: str | Path, *, include_test: bool = False):
         self.directory = Path(directory).expanduser().resolve(strict=True)
         self.dataset_file = self.directory / DATA_FILE
         self.manifest = read_json(self.directory / MANIFEST_FILE)
         m = self.manifest
-        physical = PhysicalDataset(self.dataset_file, self.directory / MANIFEST_FILE)
+        physical = PhysicalDataset(
+            self.dataset_file, self.directory / MANIFEST_FILE, include_test=include_test
+        )
         self.splits = physical.splits
         self.normalization = copy.deepcopy(m["train_only_normalization"])
         self.mean = torch.tensor(self.normalization["field_mean"], dtype=torch.float32)
@@ -246,5 +248,5 @@ def prepare(directory: Path, *, download_only: bool = False) -> None:
         )
         data._graphs.pop(index, None)
         if len(inventory) % 50 == 0:
-            print(f"Prepared {len(inventory)}/982 static graphs", flush=True)
+            print(f"Prepared {len(inventory)}/882 static graphs", flush=True)
     write_json(directory / "graph_inventory.json", inventory)

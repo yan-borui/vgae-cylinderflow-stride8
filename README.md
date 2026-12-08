@@ -1,3 +1,5 @@
+**[统一 VGAE 四卡训练、续训、导出和 Test100](UNIFIED_VGAE.md)**。本分支请使用该入口。下文为基线历史说明。
+
 # GLaDiT VGAE on MegaFlow2D Ellipse
 
 This branch implements the original high-resolution mesh UVP task: file frames 1,16,…,961, one observation and 64 predictions, Train782 / Validation100 / Test100. All training uses four GPUs and checkpoint selection uses full Validation100.
